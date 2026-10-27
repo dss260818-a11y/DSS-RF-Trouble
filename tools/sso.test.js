@@ -353,6 +353,45 @@ test('로그인 시작 — PKCE · state · nonce 를 만들어 서명한 쿠키
   assert.match(s.setCookie, /Path=\/api\/sso/);
 });
 
+/* ---- 🔴 왕복 쿠키도 세션·목록 쿠키와 **같은 자리에서** 지어지는가 ---- */
+//
+// 🔴 2026-10-27 이전에는 이 쿠키만 tools/sso.js 가 제 글자를 적고 있었고, 그래서
+//    다섯 중 이 하나에만 Secure 가 안 붙었다. 글자가 비슷해 눈으로는 안 보인다 —
+//    값으로 잰다. (붙일지 말지를 가르는 규칙 자체는 tools/auth.test.js 가 잰다)
+
+const attrsOf = setCookie => setCookie.split(';').slice(1).map(s => s.trim());
+const attrsExceptMaxAge = setCookie => attrsOf(setCookie).filter(a => !/^Max-Age=/i.test(a));
+
+test('🔴 왕복 쿠키도 같은 규칙을 쓴다 — https 면 Secure 가 붙는다', async () => {
+  const { sso } = makeSso();
+  const secured = sso.start({ headers: { 'x-forwarded-proto': 'https' } }).setCookie;
+  assert.match(secured, /^rfsso=/);
+  assert.ok(attrsOf(secured).includes('Secure'), secured);
+  // 🔵 세션 쿠키와 달라야 하는 둘은 그대로 남아 있어야 한다
+  assert.ok(attrsOf(secured).includes('Path=/api/sso'), secured);
+  assert.ok(attrsOf(secured).includes('Max-Age=600'), secured);
+
+  const plain = sso.start({ headers: {} }).setCookie;
+  assert.equal(attrsOf(plain).includes('Secure'), false, '평문인데 붙으면 로그인이 시작부터 막힌다: ' + plain);
+  // req 를 안 넘기던 지금까지의 부름도 그대로 돈다
+  assert.equal(attrsOf(sso.start().setCookie).includes('Secure'), false);
+});
+
+test('🔴 왕복 쿠키는 굽기와 지우기의 속성이 Max-Age 빼고 똑같다', async () => {
+  for (const proto of ['https', null]) {
+    const headers = proto ? { 'x-forwarded-proto': proto } : {};
+    const { sso } = makeSso();
+    const baked = sso.start({ headers }).setCookie;
+    // 지우는 쪽은 실패한 왕복에서 나온다(왕복 쿠키 없이 돌아온 경우)
+    const r = await sso.callback({ headers }, { code: 'c', state: 'nope' });
+    const cleared = r.setCookies.find(c => c.startsWith('rfsso='));
+    assert.ok(cleared, '실패한 왕복은 임시 쿠키를 치워야 한다');
+    assert.deepEqual(attrsExceptMaxAge(baked), attrsExceptMaxAge(cleared), proto || '머리말 없음');
+    assert.ok(attrsOf(cleared).includes('Max-Age=0'), cleared);
+    assert.equal(attrsOf(cleared).includes('Secure'), proto === 'https', cleared);
+  }
+});
+
 // 포털 흉내 — 코드를 받으면 신분 토큰을 준다
 function fakePortal({ nonce, status = 200, idToken, services } = {}) {
   const seen = [];
@@ -428,6 +467,33 @@ test('돌아오는 길 — 코드를 토큰으로 바꾸고 세션을 굽는다'
   assert.equal(auth.check(req), true);
   assert.equal(auth.session(req).user.sub, 'portal-user-0001');
   assert.equal(auth.services(req)[0].name, 'RF 이슈관리');
+});
+
+test('🔴 https 로 돌아온 길에서는 쿠키 **셋 다** Secure 가 붙는다', async () => {
+  // 돌아오는 길 하나가 쿠키 셋을 한꺼번에 내보낸다 — 왕복 쿠키 지우기 · 세션 ·
+  // 시스템 목록. 🔴 여기서 req 를 안 넘기면 **운영에서만** 조용히 Secure 가
+  // 빠진다. 로그인은 그대로 되므로 눈으로는 영영 안 보인다.
+  const make = async proto => {
+    const { sso, auth } = makeSso();
+    const start = sso.start();
+    const tx = auth.open(start.setCookie.slice(start.setCookie.indexOf('=') + 1).split(';')[0]);
+    const portal = fakePortal({ nonce: tx.nonce, services: [{ id: 'a', name: '가', url: 'http://a.example.test/' }] });
+    const sso2 = createSso({ config: sso.config, auth, fetchImpl: portal.fetchImpl, jwks: { resolve: resolveKey }, log: () => {} });
+    const headers = { cookie: cookieHeader(start.setCookie) };
+    if (proto) headers['x-forwarded-proto'] = proto;
+    const r = await sso2.callback({ headers }, { code: 'c', state: tx.state });
+    assert.equal(r.ok, true);
+    return r.setCookies;
+  };
+
+  const secured = await make('https');
+  assert.deepEqual(secured.map(c => c.slice(0, c.indexOf('='))), ['rfsso', 'rfsess', 'rfsvc'],
+    '셋이 다 나와야 한다 — 하나가 빠지면 아래 for 가 공짜로 통과한다');
+  for (const c of secured) assert.match(c, /; Secure$/, c);
+
+  const plain = await make(null);
+  assert.equal(plain.length, 3);
+  for (const c of plain) assert.equal(/Secure/.test(c), false, '평문으로 들어온 길에 붙이면 로그인이 안 된다: ' + c);
 });
 
 test('시스템 목록이 안 와도 로그인은 그대로 끝난다', async () => {

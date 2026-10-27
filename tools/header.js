@@ -150,8 +150,12 @@ function headerView({ session, services, issuer, currentServiceId, loginEnabled,
  * auth 를 주면 지울 쿠키까지 함께 돌려준다 — 🔴 **세션 쿠키와 시스템 목록
  * 쿠키를 둘 다** 지운다. 목록을 남겨 두면 공용 PC 에서 앞사람이 어떤 시스템을
  * 쓰는지가 뒷사람 브라우저에 그대로 남는다.
+ *
+ * req 는 **지우는 쿠키의 속성**에만 쓰인다 — 구울 때와 같은 자리에서 지어야
+ * 둘이 어긋나지 않는다(까닭은 tools/auth.js 의 cookieAttrs). 안 넘기면 평문으로
+ * 보고 Secure 가 빠진다. 🔵 넘겨도 어디로 보낼지 · 무엇을 끊을지는 달라지지 않는다.
  */
-function logoutPlan({ session, issuer, auth } = {}) {
+function logoutPlan({ session, issuer, auth, req } = {}) {
   const sso = !!(session && session.via === 'sso');
   const base = text(issuer).replace(/\/+$/, '');
   // 주소를 모르면 포털을 끊을 방법이 없다. 그때는 이 시스템만 끊고 끝낸다 —
@@ -160,7 +164,7 @@ function logoutPlan({ session, issuer, auth } = {}) {
   return {
     sso: toPortal,
     next: toPortal ? base + PORTAL_LOGOUT_PATH : '/login.html',
-    setCookies: auth ? [auth.clearCookie(), auth.clearServicesCookie()] : [],
+    setCookies: auth ? [auth.clearCookie(req), auth.clearServicesCookie(req)] : [],
   };
 }
 

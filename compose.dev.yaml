@@ -10,8 +10,11 @@ services:
     build: .
     image: rf-issue-db:dev
     container_name: rf-issue-db-dev
+    # 🔴 앞의 127.0.0.1 을 지우지 마세요 — 지우면 이 PC 의 모든 네트워크 주소에
+    #    7332 가 열려 사내망 누구나 들어옵니다. 시험용이라 로그인·자료가 더
+    #    허술한 쪽이고, 어차피 보는 사람은 이 PC 에서 봅니다(compose.yaml 과 같은 결).
     ports:
-      - "7332:7331"
+      - "127.0.0.1:7332:7331"
     env_file: docker.env
     volumes:
       - ./config.docker.json:/app/config.json:ro

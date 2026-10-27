@@ -89,8 +89,6 @@ function readCookie(req, name) {
   return '';
 }
 
-const clearTx = () => `${TX_COOKIE}=; HttpOnly; SameSite=Lax; Path=${TX_PATH}; Max-Age=0`;
-
 // 포털이 주는 값 중 우리가 담아 둘 것만 추린다. 모르는 칸은 가져오지 않는다.
 const text = (v, n) => (typeof v === 'string' && v.trim() ? v.trim().slice(0, n) : null);
 
@@ -107,8 +105,28 @@ function createSso({ config, auth, fetchImpl, jwks, log = console.error } = {}) 
   const enabled = !!(cfg.enabled && auth);
   const keys = jwks || (enabled ? createJwks({ url: cfg.jwksUrl, fetchImpl }) : null);
 
-  /** 첫 걸음 — 포털로 보낸다. */
-  function start() {
+  /* ---- 왕복 쿠키(rfsso) 를 굽고 · 지우는 자리 ---- */
+  /**
+   * 🔴 **속성은 tools/auth.js 의 cookieAttrs 하나가 짓는다.** 세션 · 시스템 목록
+   *    쿠키 넷과 **같은 규칙**(HttpOnly · SameSite · Secure)을 쓰기 위해서다.
+   *    2026-10-27 이전에는 이 파일이 제 글자를 따로 적고 있었고, 그래서 다섯 중
+   *    **이 하나에만** Secure 가 붙지 않았다 — 글자가 같아 보여서 아무도 눈치채지
+   *    못하는 종류의 어긋남이다. 이제 다섯이 한 자리에서 지어진다.
+   * 🔵 세션 쿠키와 다른 것은 둘뿐이다 — 수명이 10분이고 Path 가 /api/sso 다.
+   *    그 둘만 넘기고 나머지는 저쪽이 정한다.
+   * 🔴 굽기와 지우기가 **같은 함수**를 부른다. 두 자리에 따로 적으면 언젠가
+   *    어긋나고, 그때는 브라우저가 다른 쿠키로 보고 지우지 않는다.
+   */
+  const txAttrs = (req, maxAgeSec) => auth.cookieAttrs(req, maxAgeSec, TX_PATH);
+  const setTx = (tx, req) => `${TX_COOKIE}=${tx}; ${txAttrs(req, TX_MAX_AGE)}`;
+  const clearTx = req => `${TX_COOKIE}=; ${txAttrs(req, 0)}`;
+
+  /**
+   * 첫 걸음 — 포털로 보낸다.
+   *
+   * req 는 **왕복 쿠키에 Secure 를 붙일지**에만 쓴다. 안 넘기면 평문으로 본다.
+   */
+  function start(req) {
     if (!enabled) throw new Error('통합 로그인이 꺼져 있습니다.');
     const state = crypto.randomBytes(32).toString('base64url');
     const nonce = crypto.randomBytes(32).toString('base64url');
@@ -132,10 +150,7 @@ function createSso({ config, auth, fetchImpl, jwks, log = console.error } = {}) 
     }).toString();
 
     const tx = auth.sign({ state, nonce, verifier }, TX_MAX_AGE);
-    return {
-      url: url.toString(),
-      setCookie: `${TX_COOKIE}=${tx}; HttpOnly; SameSite=Lax; Path=${TX_PATH}; Max-Age=${TX_MAX_AGE}`,
-    };
+    return { url: url.toString(), setCookie: setTx(tx, req) };
   }
 
   /**
@@ -150,7 +165,13 @@ function createSso({ config, auth, fetchImpl, jwks, log = console.error } = {}) 
   async function callback(req, query) {
     const fail = (reason, detail) => {
       if (detail) log('[sso] ' + detail);
-      return { ok: false, location: '/login.html?error=' + encodeURIComponent(reason), setCookies: [clearTx()] };
+      // 🔵 꺼져 있으면 왕복 쿠키를 구운 적이 없어 지울 것도 없다. 속성을 지어 줄
+      //    auth 가 아예 없는 경우가 그 안에 들어 있다(enabled 가 auth 까지 본다).
+      return {
+        ok: false,
+        location: '/login.html?error=' + encodeURIComponent(reason),
+        setCookies: enabled ? [clearTx(req)] : [],
+      };
     };
 
     if (!enabled) return fail('sso', '통합 로그인이 꺼져 있습니다.');
@@ -240,7 +261,10 @@ function createSso({ config, auth, fetchImpl, jwks, log = console.error } = {}) 
       user,
       services,
       location: '/',
-      setCookies: [clearTx(), auth.setCookie(user), auth.setServicesCookie(services)],
+      // 🔴 셋 다 req 를 받는다 — Secure 를 붙일지를 **이 요청이 https 로
+      //    들어왔는가**로 가르기 때문이다(tools/auth.js 의 cookieAttrs).
+      //    안 넘기면 운영에서도 평문으로 판정돼 조용히 한 칸 약해진다.
+      setCookies: [clearTx(req), auth.setCookie(user, req), auth.setServicesCookie(services, req)],
     };
   }
 

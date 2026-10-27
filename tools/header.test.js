@@ -224,6 +224,23 @@ test('🔴 로그아웃이 rfsvc 도 지운다', () => {
   }
 });
 
+test('🔴 로그아웃이 지우는 쿠키도 「지금 요청이 https 인가」를 따른다', () => {
+  // 🔴 server.js 가 req 를 안 넘기면 여기서 걸린다 — 그러면 지우는 쿠키만 규칙이
+  //    달라지고, 평문 쪽에서 보낸 삭제는 Secure 쿠키를 아예 못 건드린다.
+  const auth = tempAuth();
+  const https = logoutPlan({ session: SSO_SESSION, issuer: ISSUER, auth, req: { headers: { 'x-forwarded-proto': 'https' } } });
+  assert.equal(https.setCookies.length, 2);
+  for (const c of https.setCookies) assert.match(c, /; Secure$/, c);
+
+  const plain = logoutPlan({ session: SSO_SESSION, issuer: ISSUER, auth, req: { headers: {} } });
+  for (const c of plain.setCookies) assert.equal(/Secure/.test(c), false, c);
+
+  // req 를 안 넘기던 지금까지의 부름도 그대로 돈다(평문으로 본다)
+  for (const c of logoutPlan({ session: SSO_SESSION, issuer: ISSUER, auth }).setCookies) {
+    assert.equal(/Secure/.test(c), false, c);
+  }
+});
+
 test('지운 목록 쿠키로는 아무것도 못 꺼낸다', () => {
   const auth = tempAuth();
   const p = logoutPlan({ session: SSO_SESSION, issuer: ISSUER, auth });

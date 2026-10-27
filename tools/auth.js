@@ -18,6 +18,9 @@
 //
 // 로그인하면 서명된 쿠키를 준다(기본 30일). 서명 열쇠는 data/.session-secret
 // 하나로 만든다. 그 파일을 지우면 모든 사람의 로그인이 한꺼번에 풀린다.
+//
+// 쿠키에 Secure 를 붙일지는 「🔴 쿠키에 Secure 를 붙일 것인가」 절에서 **한 번만**
+// 정한다(설정값 COOKIE_SECURE, 기본 auto). 쿠키마다 따로 적지 않는다.
 const crypto = require('crypto');
 const fs = require('fs');
 const path = require('path');
@@ -76,20 +79,86 @@ function cleanServices(value) {
   return out;
 }
 
+/* ============ 🔴 쿠키에 Secure 를 붙일 것인가 — 가르는 자리 하나 ============ */
 /**
- * createAuth({ dataDir, days, ssoEnabled, revocations })
+ * Secure 가 붙은 쿠키는 브라우저가 **https 로 간 자리에만** 돌려준다.
+ *   - 운영(NAS)은 DSM 리버스 프록시 뒤에 https 로 서 있으니 붙는 것이 맞다.
+ *   - 개발 PC 는 http://localhost:7331 로 도는데, 거기서 붙이면 브라우저가
+ *     쿠키를 **통째로 버려서 로그인이 안 된다.** 오류도 안 난다 — 로그인은 매번
+ *     성공하는데 다음 요청에 쿠키가 없어 또 포털로 간다.
+ * 그래서 한쪽으로 못 박지 않고 가른다.
+ *
+ * 설정값 COOKIE_SECURE (docker.env / .env). 적는 말은 셋뿐이고, 셋이 아닌 글자는
+ * 전부 auto 로 읽는다(SSO=off 와 같은 방식 — 이 집은 정해진 낱말만 본다).
+ *   auto   🔵 **기본값.** 요청마다 isHttpsRequest 로 가른다.
+ *   on     늘 붙인다.
+ *   off    안 붙인다. 🔴 **운영에서 로그인이 막혔을 때 되돌리는 손잡이**다.
+ *          이것 하나를 적고 다시 켜면 2026-10-27 이전 동작으로 돌아간다.
+ */
+const COOKIE_SECURE_MODES = ['auto', 'on', 'off'];
+const cookieSecureMode = value => {
+  const v = String(value == null ? '' : value).trim().toLowerCase();
+  return COOKIE_SECURE_MODES.includes(v) ? v : 'auto';
+};
+
+/**
+ * 이 요청이 https 로 들어왔는가.
+ *
+ * 🔴 **우리 서버가 https 를 직접 받는 일은 없다.** 운영에서도 DSM 리버스 프록시가
+ *    https 를 풀어 평문으로 넘겨 준다 — 연결만 보면 운영도 개발도 똑같이 http 다.
+ *    그래서 프록시가 덧붙이는 X-Forwarded-Proto 를 본다(A/S 의
+ *    src/lib/auth/request-guards.ts 가 같은 판단을 같은 머리말로 한다).
+ *
+ * 🔴 **이 머리말은 위조할 수 있다.** 프록시를 거치지 않고 컨테이너에 바로 닿은
+ *    사람이 아무 값이나 적어 보낼 수 있다. 그래도 이 자리에서는 위험이 아니다 —
+ *    위조해서 얻는 것이 「내가 받을 쿠키에 Secure 가 붙는다」뿐이고 그건 제
+ *    쿠키를 제가 더 조이는 일이다. 쓸모 있는 반대 방향(남의 쿠키에서 Secure 를
+ *    떼기)은 **남의 브라우저가 이 머리말을 보내게 만들 수 없어** 되지 않는다.
+ *
+ * 🔴 **머리말이 아예 없는 경우가 더 무섭다.** 프록시가 그것을 안 붙이는 설정이면
+ *    운영이 영영 평문으로 판정돼 Secure 가 **한 번도 안 붙는데 아무 증상이 없다.**
+ *    그래서 머리말이 없으면 fallbackHttps 를 따른다 — server.js 는 거기에
+ *    「포털에 등록해 둔 우리 주소(SSO_REDIRECT_URI)가 https 인가」를 넣는다.
+ *    포털이 사람을 https 주소로 돌려보낸다면 이 사이트는 https 로 서비스되고
+ *    있다는 뜻이다. 포털 쪽(dss-auth)은 이 설정값 하나만으로 Secure 를 정한다.
+ */
+function isHttpsRequest(req, fallbackHttps = false) {
+  // 언젠가 이 서버가 TLS 를 직접 받게 되면 이 줄이 먼저 맞는다. 지금은 늘 거짓이다.
+  if (req && req.socket && req.socket.encrypted) return true;
+  const raw = req && req.headers ? req.headers['x-forwarded-proto'] : '';
+  // 프록시가 여럿이면 쉼표로 이어 붙는다. 맨 앞이 사람과 가장 가까운 쪽이다.
+  const first = String(raw || '').split(',')[0].trim().toLowerCase();
+  if (first === 'https') return true;
+  if (first === 'http') return false;
+  return !!fallbackHttps;
+}
+
+/**
+ * createAuth({ dataDir, days, ssoEnabled, revocations, cookieSecure, siteUrl })
  *
  *   revocations  끊긴 사람 명부(tools/revoked.js). 🔵 **없어도 된다** — 안 넣으면
  *                끊긴 사람이 하나도 없는 것과 똑같이 돈다(지금까지의 동작 그대로).
  *                넣으면 session() 이 쿠키를 받을 때마다 한 번 더 묻는다.
+ *   cookieSecure 'auto'(기본) · 'on' · 'off'. 바로 위 cookieSecureMode 참고.
+ *   siteUrl      이 시스템의 바깥 주소(SSO_REDIRECT_URI). auto 일 때 **프록시가
+ *                아무 말도 안 해 준 요청**의 기준이 된다. 안 주면 http 로 본다 —
+ *                개발 PC 와 시험이 그 자리에 있다.
  */
 // 세션 쿠키의 수명(일). 🔴 끊긴 사람 명부의 청소 주기도 이 값을 따라가야 한다
 // (tools/revoked.js 의 ttlSec) — 그래서 숫자를 두 곳에 적지 않고 여기서 꺼내 쓴다.
 const DEFAULT_DAYS = 30;
 
-function createAuth({ dataDir, days = DEFAULT_DAYS, ssoEnabled = false, revocations = null }) {
+function createAuth({ dataDir, days = DEFAULT_DAYS, ssoEnabled = false, revocations = null,
+  cookieSecure = 'auto', siteUrl = '' }) {
   const enabled = !!ssoEnabled;
   const maxAge = days * 86400;
+
+  const secureMode = cookieSecureMode(cookieSecure);
+  const siteIsHttps = /^https:\/\//i.test(String(siteUrl == null ? '' : siteUrl).trim());
+  const secureFor = req =>
+    secureMode === 'on' ? true
+      : secureMode === 'off' ? false
+        : isHttpsRequest(req, siteIsHttps);
 
   // 🔴 열쇠 재료 끝의 빗금은 **옛 모양을 그대로 둔 것**이다. 전에는 여기에 팀
   //    비밀번호가 붙었고(`… + '|' + password`), 그 값을 비워 둔 채 돌던 지금
@@ -200,16 +269,43 @@ function createAuth({ dataDir, days = DEFAULT_DAYS, ssoEnabled = false, revocati
   }
 
   /**
-   * 세션 쿠키를 굽는다. 포털에서 받아 온 사람(user)을 함께 담는다.
+   * 🔴 **쿠키 속성을 적는 자리는 여기 하나뿐이다.**
    *
-   * Secure 를 붙이지 않는다: 이 시스템은 사내망에서 http 로 돈다(Dockerfile 의
-   * 건강검사부터 http 다). 붙이면 지금 환경에서 쿠키가 통째로 버려져 로그인이
-   * 안 된다. https 뒤로 옮기는 날 세 쿠키(세션 · 왕복 · 시스템 목록)를 **함께**
-   * 고쳐야 한다 — 하나만 바꾸면 그 하나만 조용히 사라진다.
+   * 2026-10-27 이전에는 아래 넷(세션 굽기 · 세션 지우기 · 목록 굽기 · 목록
+   * 지우기)이 같은 글자를 **각자 네 번** 적고 있었고, 그 자리 주석이 「하나만
+   * 바꾸면 그 하나만 조용히 사라진다」고 경고하고 있었다. 경고를 지키는 대신
+   * **따로 적을 수 없게** 만들었다 — 속성이 바뀌어야 하면 이 줄 하나가 바뀐다.
+   *
+   * 🔴 **지울 때도 같은 속성이어야 한다.** 그래서 clear 쪽도 이 함수를 부른다.
+   *    브라우저가 같은 쿠키인지 가르는 것은 이름 · 도메인 · 경로라서, https 로
+   *    보낸 삭제라면 Secure 한 글자가 빠져도 대개는 먹는다 — 그 한 글자만 놓고
+   *    보면 작은 일이다. 진짜 까닭은 둘이다.
+   *      ① 평문(http)에서 보낸 Set-Cookie 는 Secure 쿠키를 아예 못 건드린다.
+   *      ② 속성을 두 자리에 **따로** 적으면 언젠가 Path 나 SameSite 가 어긋나고,
+   *         그때는 정말로 안 지워진다 — 로그아웃이 조용히 반만 된다.
+   *    한 자리에서 지으면 ②가 일어날 수 없다.
+   *
+   * 🔴 **이 함수를 쓰는 쿠키는 다섯이다.** 아래 넷과, 왕복 쿠키(tools/sso.js 의
+   *    rfsso). 저쪽은 auth.cookieAttrs 로 불러 쓴다 — 그래서 path 를 받는다.
+   *    새 쿠키가 생기면 여기로 와야 하고, 제 글자를 적는 쿠키가 다시 생기면
+   *    그 하나만 조용히 규칙에서 빠진다.
+   *
+   *   req        지금 들어온 요청. 없으면 평문으로 본다(시험 · tools/smoke-ui.js).
+   *   maxAgeSec  0 이면 지우는 쿠키다.
+   *   path       아래 넷은 '/', 왕복 쿠키는 '/api/sso'. 그것 말고는 다 같다.
    */
-  const setCookie = user =>
-    `${COOKIE}=${sign({ via: 'sso', user: user || null }, maxAge)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
-  const clearCookie = () => `${COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
+  const cookieAttrs = (req, maxAgeSec, path = '/') =>
+    `HttpOnly; SameSite=Lax; Path=${path}; Max-Age=${maxAgeSec}` + (secureFor(req) ? '; Secure' : '');
+
+  /**
+   * 세션 쿠키를 굽는다 · 지운다. 포털에서 받아 온 사람(user)을 함께 담는다.
+   *
+   * 🔴 req 를 받는 까닭은 Secure 하나 때문이다. 안 넘기면 평문으로 보고 Secure 가
+   *    빠진다 — 운영에서 그러면 **조용히 한 칸 약해진다**(로그인은 그대로 된다).
+   */
+  const setCookie = (user, req) =>
+    `${COOKIE}=${sign({ via: 'sso', user: user || null }, maxAge)}; ${cookieAttrs(req, maxAge)}`;
+  const clearCookie = req => `${COOKIE}=; ${cookieAttrs(req, 0)}`;
 
   /**
    * 시스템 목록 쿠키.
@@ -219,11 +315,11 @@ function createAuth({ dataDir, days = DEFAULT_DAYS, ssoEnabled = false, revocati
    * 앞사람의 목록이 뒷사람 화면에 남으면 안 되기 때문이다. 로그인은 이 줄이
    * 있으나 없으나 똑같이 끝난다.
    */
-  const clearServicesCookie = () => `${SERVICES_COOKIE}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0`;
-  function setServicesCookie(services) {
+  const clearServicesCookie = req => `${SERVICES_COOKIE}=; ${cookieAttrs(req, 0)}`;
+  function setServicesCookie(services, req) {
     const list = cleanServices(services);
-    if (!list.length) return clearServicesCookie();
-    return `${SERVICES_COOKIE}=${sign({ services: list }, maxAge)}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${maxAge}`;
+    if (!list.length) return clearServicesCookie(req);
+    return `${SERVICES_COOKIE}=${sign({ services: list }, maxAge)}; ${cookieAttrs(req, maxAge)}`;
   }
 
   // 위조 · 변조 · 만료는 모두 빈 목록이다. 머리말은 곁다리인데 여기서 터지면
@@ -240,6 +336,11 @@ function createAuth({ dataDir, days = DEFAULT_DAYS, ssoEnabled = false, revocati
     setCookie, clearCookie,
     setServicesCookie, clearServicesCookie, services,
     sign, open,
+    // 🔴 왕복 쿠키(tools/sso.js 의 rfsso)가 이것을 불러 쓴다. 내주지 않으면
+    //    저쪽이 제 글자를 다시 적게 되고, 그 하나만 규칙에서 빠진다.
+    cookieAttrs,
+    // 서버를 켤 때 「지금 어떤 규칙인가」를 사람에게 보여 줄 수 있게 내놓는다.
+    cookieSecureMode: secureMode,
     COOKIE, SERVICES_COOKIE,
   };
 }
@@ -310,5 +411,6 @@ function markReturn(location) {
 
 module.exports = {
   createAuth, cleanServices, entryPlan, markReturn,
+  isHttpsRequest, cookieSecureMode, COOKIE_SECURE_MODES,
   COOKIE, SERVICES_COOKIE, LOGIN_PAGE, SSO_START, RETURN_MARK, DEFAULT_DAYS,
 };

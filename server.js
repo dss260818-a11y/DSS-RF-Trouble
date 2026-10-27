@@ -52,7 +52,18 @@ const SSO_CFG = readSsoConfig(process.env);
 // 🔴 수명을 **auth 와 같은 값**으로 넘긴다. 짧게 넘기면 아직 살아 있는 쿠키를
 //    막던 줄이 먼저 지워진다.
 const REVOCATIONS = createRevocations({ dataDir: DATA, ttlSec: DEFAULT_DAYS * 86400 });
-const AUTH = createAuth({ dataDir: DATA, ssoEnabled: SSO_CFG.enabled, revocations: REVOCATIONS });
+// 🔴 쿠키에 Secure 를 붙일지는 tools/auth.js 가 **한 자리에서** 정한다. 여기서
+//    주는 것은 재료 둘뿐이다 — 설정값(COOKIE_SECURE, 기본 auto)과, 프록시가
+//    X-Forwarded-Proto 를 안 붙여 준 요청의 기준이 될 **우리 바깥 주소**.
+//    그 주소로 SSO_REDIRECT_URI 를 쓴다: 포털이 사람을 https 주소로 돌려보낸다면
+//    이 사이트는 https 로 서비스되고 있다는 뜻이다. 개발 PC 는 http 라 안 붙는다.
+const AUTH = createAuth({
+  dataDir: DATA,
+  ssoEnabled: SSO_CFG.enabled,
+  revocations: REVOCATIONS,
+  cookieSecure: process.env.COOKIE_SECURE,
+  siteUrl: SSO_CFG.redirectUri,
+});
 const SSO = createSso({ config: SSO_CFG, auth: AUTH });
 // 🔴 포털이 **우리에게** 말을 거는 길 둘(끊어라 신호 · 내 알림 내주기).
 //    방향도 자격도 아래 NOTIFY 와 반대다 — tools/portal.js 머리말.
@@ -899,7 +910,9 @@ const server = http.createServer(async (req, res) => {
       // 끊는 범위와 지울 쿠키는 tools/header.js 가 정한다(시험이 거기 있다).
       // 요약하면 — 세션 쿠키와 시스템 목록 쿠키를 늘 지우고, 통합 로그인으로
       // 들어온 사람만 포털의 로그아웃 주소로 보낸다.
-      const plan = logoutPlan({ session: AUTH.session(req), issuer: SSO_CFG.issuer, auth: AUTH });
+      // 🔴 req 를 함께 넘긴다 — 지우는 쿠키도 **구울 때와 같은 속성**이어야 한다
+      //    (Secure 가 그중 하나다). 까닭은 tools/auth.js 의 cookieAttrs.
+      const plan = logoutPlan({ session: AUTH.session(req), issuer: SSO_CFG.issuer, auth: AUTH, req });
       res.setHeader('Set-Cookie', plan.setCookies);
       // 🔴 303 으로 되돌리지 않는다. 화면은 이 길을 fetch 로 부르는데(app.js),
       //    fetch 는 리디렉션을 **제가** 따라가 버린다 — 포털의 로그아웃 주소를
@@ -912,7 +925,9 @@ const server = http.createServer(async (req, res) => {
     /* ---- 통합 로그인 왕복 (포털이 꺼져 있으면 이 길 자체가 없다) ---- */
     if (p === '/api/sso/start' && req.method === 'GET') {
       if (!SSO.enabled) { res.writeHead(404); return res.end('not found'); }
-      const s = SSO.start();
+      // 🔴 req 를 넘긴다 — 왕복 쿠키도 세션·목록 쿠키와 **같은 규칙**으로 굽는다
+      //    (tools/auth.js 의 cookieAttrs). 안 넘기면 이 하나만 평문 규칙이 된다.
+      const s = SSO.start(req);
       res.writeHead(302, { Location: s.url, 'Set-Cookie': s.setCookie, 'Cache-Control': 'no-store' });
       return res.end();
     }

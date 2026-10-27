@@ -19,7 +19,7 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 
-const { createAuth, cleanServices, entryPlan, markReturn } = require('./auth');
+const { createAuth, cleanServices, entryPlan, markReturn, isHttpsRequest, cookieSecureMode } = require('./auth');
 
 const TEMP = [];
 function tempDir() {
@@ -295,4 +295,120 @@ test('포털이 로그인을 물으면 거기서 선다 (되돌아오지 않는�
   const trail = walk({ portalLogsIn: false });
   assert.equal(trail.at(-1), PORTAL);
   assert.equal(portalHops(trail), 1);
+});
+
+/* ================= 🔴 쿠키의 Secure — 같은 규칙을 쓰는가 ================= */
+//
+// 🔴 이 절은 **글자가 아니라 값**을 잰다. "Secure 라고 적혀 있나" 가 아니라
+//    「쿠키를 실제로 구워서 속성을 꺼내 견준다」 — 하나가 제 글자를 따로 적기
+//    시작하면 바로 여기서 걸린다.
+//
+// 🔴 **빠진 쿠키가 있으면 이 절이 통째로 무력해진다.** 그래서 아래 fourCookies
+//    가 늘 넷인지부터 센다.
+// 🔴 규칙을 쓰는 쿠키는 **다섯**이다. 다섯째인 왕복 쿠키(rfsso)는 tools/sso.js 가
+//    굽는 것이라 그쪽 시험(tools/sso.test.js 의 「왕복 쿠키도 같은 규칙을 쓴다」)이
+//    잰다. 여기서 안 보인다고 없는 것이 아니다.
+
+const SVC_LIST = [{ id: 'a', name: '가', url: 'http://example.test/a' }];
+
+// `rfsess=값; HttpOnly; SameSite=Lax; …` 에서 **속성만** 꺼낸다.
+const attrsOf = setCookie => setCookie.split(';').slice(1).map(s => s.trim());
+// 굽는 쿠키와 지우는 쿠키는 Max-Age 만 다를 수 있다(수명 vs 0). 그것만 빼고 견준다.
+const attrsExceptMaxAge = setCookie => attrsOf(setCookie).filter(a => !/^Max-Age=/i.test(a));
+
+// 이 요청으로 구울 수 있는 쿠키 **전부**.
+const fourCookies = (auth, req) => ({
+  '세션 굽기': auth.setCookie(USER, req),
+  '세션 지우기': auth.clearCookie(req),
+  '목록 굽기': auth.setServicesCookie(SVC_LIST, req),
+  '목록 지우기': auth.clearServicesCookie(req),
+});
+
+const reqProto = proto => ({ headers: proto == null ? {} : { 'x-forwarded-proto': proto } });
+
+test('🔴 https 로 들어온 요청 — 쿠키 넷에 **전부** Secure 가 붙는다', () => {
+  const four = fourCookies(newAuth(), reqProto('https'));
+  assert.equal(Object.keys(four).length, 4, '잴 쿠키가 넷이 아니다 — 표본이 비면 이 절은 공짜로 통과한다');
+  for (const [name, c] of Object.entries(four)) {
+    assert.ok(attrsOf(c).includes('Secure'), name + ' 에 Secure 가 없다: ' + c);
+  }
+});
+
+test('🔴 평문으로 들어온 요청 — 넷 다 Secure 가 없다 (개발 PC 의 http 로그인이 막히지 않는다)', () => {
+  // 프록시가 http 라고 말해 준 경우와, 아무 말도 없는 경우(= PC 에서 그냥 실행).
+  for (const req of [reqProto('http'), reqProto(null), undefined]) {
+    const four = fourCookies(newAuth(), req);
+    assert.equal(Object.keys(four).length, 4);
+    for (const [name, c] of Object.entries(four)) {
+      assert.equal(attrsOf(c).includes('Secure'), false, name + ' 에 Secure 가 붙었다: ' + c);
+      // 쿠키가 버려지면 로그인이 조용히 안 되는 자리다. 모양도 함께 지킨다.
+      assert.ok(attrsOf(c).includes('HttpOnly'), name);
+    }
+  }
+});
+
+test('🔴 굽는 쿠키와 지우는 쿠키의 속성이 Max-Age 빼고 똑같다 (두 자리에 따로 적지 않는다)', () => {
+  for (const req of [reqProto('https'), reqProto('http')]) {
+    const four = fourCookies(newAuth(), req);
+    assert.deepEqual(attrsExceptMaxAge(four['세션 굽기']), attrsExceptMaxAge(four['세션 지우기']));
+    assert.deepEqual(attrsExceptMaxAge(four['목록 굽기']), attrsExceptMaxAge(four['목록 지우기']));
+    // 지우는 쪽은 Max-Age 만 다르다
+    assert.ok(attrsOf(four['세션 지우기']).includes('Max-Age=0'));
+    assert.ok(attrsOf(four['목록 지우기']).includes('Max-Age=0'));
+  }
+});
+
+test('🔴 그릴 칸이 없어 지우기로 떨어진 목록 쿠키에도 같은 규칙이 걸린다', () => {
+  const auth = newAuth();
+  // 주소 없는 칸만 있으면 setServicesCookie 는 지우는 쿠키를 돌려준다
+  for (const list of [[], [{ id: 'x', name: '이름만' }]]) {
+    const c = auth.setServicesCookie(list, reqProto('https'));
+    assert.ok(attrsOf(c).includes('Max-Age=0'), c);
+    assert.ok(attrsOf(c).includes('Secure'), c);
+  }
+});
+
+test('COOKIE_SECURE=on · off 는 요청이 무엇이든 이긴다 (운영에서 되돌리는 손잡이)', () => {
+  for (const req of [reqProto('https'), reqProto('http'), undefined]) {
+    for (const c of Object.values(fourCookies(newAuth({ cookieSecure: 'on' }), req))) {
+      assert.ok(attrsOf(c).includes('Secure'), 'on 인데 안 붙었다: ' + c);
+    }
+    for (const c of Object.values(fourCookies(newAuth({ cookieSecure: 'off' }), req))) {
+      assert.equal(attrsOf(c).includes('Secure'), false, 'off 인데 붙었다: ' + c);
+    }
+  }
+});
+
+test('🔴 프록시가 아무 말도 안 해 주면 우리 바깥 주소(SSO_REDIRECT_URI)를 따른다', () => {
+  // 프록시가 X-Forwarded-Proto 를 안 붙이는 설정이면, 이 줄이 없을 때 운영에서
+  // Secure 가 **한 번도 안 붙고 아무 증상이 없다.**
+  const https = newAuth({ siteUrl: 'https://rf.example.test/api/sso/callback' });
+  const http = newAuth({ siteUrl: 'http://localhost:7331/api/sso/callback' });
+  for (const c of Object.values(fourCookies(https, reqProto(null)))) assert.ok(attrsOf(c).includes('Secure'), c);
+  for (const c of Object.values(fourCookies(http, reqProto(null)))) assert.equal(attrsOf(c).includes('Secure'), false, c);
+  // 🔴 프록시가 말을 하면 그쪽이 이긴다 — 바깥 주소는 어디까지나 모를 때의 기준이다.
+  for (const c of Object.values(fourCookies(https, reqProto('http')))) assert.equal(attrsOf(c).includes('Secure'), false, c);
+});
+
+test('isHttpsRequest — 무엇을 보고 가르는가', () => {
+  assert.equal(isHttpsRequest(reqProto('https')), true);
+  assert.equal(isHttpsRequest(reqProto('HTTPS')), true, '대소문자를 가리지 않는다');
+  assert.equal(isHttpsRequest({ headers: { 'x-forwarded-proto': ' https , http ' } }), true, '맨 앞이 사람과 가장 가까운 쪽이다');
+  assert.equal(isHttpsRequest(reqProto('http')), false);
+  // TLS 를 직접 받는 날이 오면 머리말보다 이쪽이 먼저다
+  assert.equal(isHttpsRequest({ socket: { encrypted: true }, headers: {} }), true);
+  // 모르는 글자 · 머리말 없음 · 요청 자체가 없음 → 기준값(둘째 인자)을 따른다
+  for (const req of [reqProto('wss'), reqProto(''), reqProto(null), undefined, {}]) {
+    assert.equal(isHttpsRequest(req), false, '기준값이 없으면 평문으로 본다');
+    assert.equal(isHttpsRequest(req, true), true);
+  }
+});
+
+test('COOKIE_SECURE 는 정해진 세 낱말만 본다 (나머지는 auto)', () => {
+  assert.equal(cookieSecureMode('on'), 'on');
+  assert.equal(cookieSecureMode(' OFF '), 'off');
+  assert.equal(cookieSecureMode('auto'), 'auto');
+  for (const v of ['', 'true', '1', 'yes', null, undefined, '아무거나']) {
+    assert.equal(cookieSecureMode(v), 'auto', String(v));
+  }
 });
