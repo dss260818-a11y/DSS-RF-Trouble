@@ -13,6 +13,9 @@ const { headerView, logoutPlan } = require('./tools/header');
 const { createNotifier, bellFeed, feedPlan, dismissPlan } = require('./tools/notify');
 const { createRevocations } = require('./tools/revoked');
 const { createPortalGateway } = require('./tools/portal');
+// 출장 일정을 밖의 사내 시스템에 내주는 읽기 전용 통로. 🔴 위 portal.js 와
+// 주소 앞머리가 같아 보이지만 **부르는 쪽도 자격도 다르다**(그 파일 머리말).
+const { tripsFeed, tripsBetween, TRIPS_FEED_PATH, TRIP_FIELDS } = require('./tools/trips-api');
 const { buildIssueXlsx } = require('./tools/issue-xlsx');
 const { msgSentTime, msgBody, msgRequest } = require('./tools/msg-date');
 
@@ -122,8 +125,12 @@ function saveIssues() {
 const TRIPS_PATH = path.join(DATA, 'trips.json');
 let TRIPS = readJson(TRIPS_PATH, []);
 const TRIP_TYPES = ['RF', 'MB', 'CABLE', 'OVERSEAS'];
-const TRIP_FIELDS = ['type', 'date', 'customer', 'site', 'product', 'lot', 'serial',
-  'spec', 'length', 'qty', 'deliverer', 'memo', 'endDate', 'place', 'purpose'];
+// 🔴 사람이 적는 칸 열다섯(TRIP_FIELDS)은 **tools/trips-api.js 로 옮겼다.**
+//    그 목록이 밖에 내주는 줄의 계약서이기도 한데, 이 파일은 require 하는 순간
+//    서버가 떠서 시험이 꺼내 볼 수 없다. 여기서 쓰는 곳은 아래 pickTrip 하나다
+//    (tripError 가 보는 것은 TRIP_TYPES 와 꼭 있어야 하는 칸 몇이다).
+//    🔵 id · createdAt · updatedAt 은 아래 POST 처리기가 붙이는 값이라 그
+//    목록에 없다.
 
 function pickTrip(src) {
   const o = {};
@@ -979,6 +986,31 @@ const server = http.createServer(async (req, res) => {
       }));
     }
 
+    /* ---- 🔴 밖의 사내 시스템이 **우리에게** 묻는 길 ---- */
+    //
+    // 🔴 **관문보다 위에 둔다.** 위 포털 창구들과 같은 까닭이다 — 아래 entryPlan
+    //    은 로그인 안 된 요청에게 401 을 준다. 부르는 쪽은 사람이 아니라 휴가
+    //    관리의 **서버**라 우리 세션 쿠키가 없고, 아래에 두면 통째로 401 이 된다.
+    // 🔴 **판정을 여기 적지 않는다.** 자격도 메서드도 전부 tools/trips-api.js 에
+    //    있다 — 여기 적은 if 는 서버를 띄워야만 돌려 볼 수 있어 「막아야 하는
+    //    경우」를 시험으로 물을 수 없다. 그래서 **경로만** 보고 넘긴다.
+    //    🔴 `req.method === 'GET'` 을 여기 붙이면 안 된다. 붙이는 순간 POST 는 이
+    //    줄을 못 만나고 아래 관문의 401 로 흘러가, 「쓰기가 안 된다」를 저쪽
+    //    시험이 물 수 없게 된다(tripsFeed 가 405 로 답하는 자리다).
+    if (p === TRIPS_FEED_PATH) {
+      return sendPlan(res, tripsFeed({
+        method: req.method,
+        // 🔴 자격은 **머리말로만** 받는다. 쿼리에 실으면 서버 접근 기록과
+        //    브라우저 히스토리에 그대로 남아 값을 다시 발급해야 한다.
+        authorization: req.headers.authorization,
+        from: u.searchParams.get('from'),
+        to: u.searchParams.get('to'),
+        trips: TRIPS,
+        // 🔴 부를 때마다 읽는다. 뜰 때 한 번 읽어 두면 시험이 갈아 끼울 수 없다.
+        token: process.env.TRIPS_API_TOKEN,
+      }));
+    }
+
     // 🔴 관문. 무엇을 열어 두고 어디로 보내는지는 tools/auth.js 의 entryPlan 이
     //    정한다(시험이 거기 있다). 요약하면 — 로그인 안 된 사람은 로그인 화면을
     //    거치지 않고 바로 포털로, 포털에 다녀왔는데도 안 되면 그 자리에 세운다.
@@ -1145,9 +1177,12 @@ const server = http.createServer(async (req, res) => {
 
     /* ---- 출장 일정 ---- */
     if (p === '/api/trips' && req.method === 'GET') {
-      const from = u.searchParams.get('from') || '', to = u.searchParams.get('to') || '9999';
-      // 기타 출장처럼 여러 날에 걸친 일정은 그 주와 하루라도 겹치면 보여 준다
-      return send(res, 200, { trips: TRIPS.filter(t => t.date <= to && (t.endDate || t.date) >= from) });
+      // 기타 출장처럼 여러 날에 걸친 일정은 그 주와 하루라도 겹치면 보여 준다.
+      // 🔴 고르는 식은 tools/trips-api.js 에 있다 — 밖에 내주는 통로와 **같은
+      //    함수를 쓴다.** 베껴 적으면 둘이 다르게 거르기 시작하고, 그 어긋남은
+      //    오류가 아니라 「없음」으로 보여서 아무도 신고하지 않는다.
+      //    🔵 기본값(from 없으면 '' · to 없으면 '9999')도 그 함수가 들고 있다.
+      return send(res, 200, { trips: tripsBetween(TRIPS, u.searchParams.get('from'), u.searchParams.get('to')) });
     }
     if (p === '/api/trips' && req.method === 'POST') {
       const t = pickTrip(await body(req));

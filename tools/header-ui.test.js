@@ -1,6 +1,6 @@
 // 머리말 **모양** 시험 — Node 에 들어 있는 시험 틀(node --test)로 돈다.
 //
-//   node --test tools/auth.test.js tools/sso.test.js tools/header.test.js tools/header-ui.test.js tools/notify.test.js tools/portal.test.js
+//   node --test tools/auth.test.js tools/sso.test.js tools/header.test.js tools/header-ui.test.js tools/notify.test.js tools/portal.test.js tools/trips-api.test.js
 //
 // ── 🔴 왜 글자로 재는가 ──────────────────────────────────────────────────────
 // 이 저장소에는 브라우저를 띄우는 시험이 없다(tools/smoke-ui.js 는 서버가 떠 있어야
